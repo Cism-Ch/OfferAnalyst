@@ -38,6 +38,7 @@ STATE_FILE = ROOT_DIR / ".agents" / "telemetry" / "cognitive_state.json"
 FALLBACK_PRICING = {
     "gemini-3.8-flash": {"in": 0.00000015, "out": 0.0000006, "cache": 0.0000000375},
     "gemini-2.5-flash": {"in": 0.00000015, "out": 0.0000006, "cache": 0.0000000375},
+    "gemini-4-hydrogen": {"in": 0.00000125, "out": 0.000005, "cache": 0.0000003125},
     "gemini-4-argon": {"in": 0.00000125, "out": 0.000005, "cache": 0.0000003125},
     "gemini-2.5-pro": {"in": 0.00000125, "out": 0.000005, "cache": 0.0000003125},
     "claude-3-5-sonnet": {"in": 0.000003, "out": 0.000015, "cache": 0.0000003},
@@ -96,25 +97,30 @@ def find_active_task() -> tuple[str, str]:
     return ("TASK-DEV-01", "General Milestone Execution")
 
 
+EFFORT_QUALIFIERS = {"low", "medium", "high", "fast", "thinking", "default", "auto", "max", "minimal"}
+
 def _normalize_model_label(raw_segment: str) -> str:
-    clean = raw_segment.lower().strip()
-    if "argon" in clean or "gemini 4" in clean or "gemini-4" in clean:
-        return "gemini-4-argon"
-    if "3.8" in clean:
-        return "gemini-3.8-flash"
-    if "2.5-pro" in clean or "pro" in clean:
-        return "gemini-2.5-pro"
-    if "2.5" in clean or "flash" in clean:
-        return "gemini-2.5-flash" if "2.5" in clean else "gemini-3.8-flash"
-    if "claude" in clean:
-        return "claude-3-5-sonnet"
-    if "gpt-4" in clean:
-        return "gpt-4o"
-    return clean
+    """Dynamically normalizes any human-readable LLM model label into a stable lowercase slug."""
+    clean = raw_segment.strip().strip("`'\".,;:")
+    if not clean:
+        return "unknown-model"
+
+    def _strip_effort(match: re.Match) -> str:
+        inner = match.group(1).strip().lower()
+        return "" if inner in EFFORT_QUALIFIERS else f" {inner}"
+
+    without_effort = re.sub(r"\(([^)]+)\)", _strip_effort, clean)
+    slug = re.sub(r"[^a-z0-9.]+", "-", without_effort.lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    return slug or "unknown-model"
 
 
 def _detect_model_from_events(events: list[dict]) -> Optional[str]:
     for ev in reversed(events):
+        if isinstance(ev, dict):
+            explicit = ev.get("model") or ev.get("model_name") or ev.get("modelId")
+            if isinstance(explicit, str) and explicit.strip():
+                return _normalize_model_label(explicit)
         if ev.get("type") != "USER_INPUT":
             continue
         content = str(ev.get("content", ""))
@@ -302,8 +308,21 @@ def extract_real_session_metrics(since_iso: Optional[str] = None) -> Optional[di
     return None
 
 
+def _resolve_model_pricing(model: str) -> dict:
+    """Resolves token pricing by exact match first, then dynamically by model family/tier."""
+    slug = _normalize_model_label(model)
+    if slug in FALLBACK_PRICING:
+        return FALLBACK_PRICING[slug]
+    tokens = set(re.split(r"[-._]+", slug))
+    if tokens & {"flash", "lite", "mini", "haiku", "nano", "small"}:
+        return {"in": 0.00000015, "out": 0.0000006, "cache": 0.0000000375}
+    if tokens & {"opus", "ultra", "o1", "o3"}:
+        return {"in": 0.000015, "out": 0.000075, "cache": 0.0000015}
+    return {"in": 0.00000125, "out": 0.000005, "cache": 0.0000003125}
+
+
 def _estimate_run_cost(model: str, prompt_tokens: int, output_tokens: int, cached_tokens: int) -> float:
-    rates = FALLBACK_PRICING.get(model, FALLBACK_PRICING["gemini-3.8-flash"])
+    rates = _resolve_model_pricing(model)
     uncached = max(0, prompt_tokens - cached_tokens)
     cost = (uncached * rates["in"]) + (cached_tokens * rates["cache"]) + (output_tokens * rates["out"])
     return round(cost, 6)
@@ -383,13 +402,30 @@ def _record_standalone_state(
     meta["target_path"] = str(ROOT_DIR.resolve())
     meta["last_updated"] = datetime.now(timezone.utc).isoformat()
 
+    prev_rule_ids = {
+        str(r.get("rule_id", "")).upper()
+        for r in data.get("active_rules_for_agents", [])
+        if isinstance(r, dict) and r.get("rule_id")
+    }
     _sync_standalone_rules(data)
+    curr_rule_ids = {
+        str(r.get("rule_id", "")).upper()
+        for r in data.get("active_rules_for_agents", [])
+        if isinstance(r, dict) and r.get("rule_id")
+    }
+    newly_added_rules = sorted(curr_rule_ids - prev_rule_ids) if prev_rule_ids else []
+
     runs = data.setdefault("runs_history", [])
     run_num = len(runs) + 1
     eval_score = float(traj_data.get("total_score", 100))
     status = traj_data.get("status", "PASS")
     is_success = (status == "PASS" and eval_score >= 100)
     first_pass = (is_success and attempts == 1)
+    failed_step_names = [
+        str(s.get("step", "unknown"))
+        for s in traj_data.get("failed_steps", [])
+        if isinstance(s, dict)
+    ]
 
     steps = [
         {"step": 1, "type": "REASONING", "label": "Contextual rule resolution & repo mapping", "status": "OK", "ms": 450},
@@ -418,7 +454,8 @@ def _record_standalone_state(
         "eval_score": eval_score,
         "duration_sec": duration_sec,
         "estimated_cost_usd": _estimate_run_cost(model, prompt_tokens, output_tokens, cached_tokens),
-        "failure_category": "CLEAN_PASS" if is_success else "UNKNOWN_FAILURE",
+        "failure_category": "CLEAN_PASS" if is_success else (failed_step_names[0].upper() if failed_step_names else "UNKNOWN_FAILURE"),
+        "failed_step_names": failed_step_names,
         "telemetry_source": telemetry_source,
         "injected_rule_ids": injected_rules,
         "metrics": {
@@ -431,23 +468,36 @@ def _record_standalone_state(
         },
         "cognitive_steps": steps,
         "rsi_mutation_triggered": {
-            "mutated": attempts > 1 and is_success,
-            "rule_added": f"R-AUTO-{run_num:02d}" if (attempts > 1 and is_success) else None,
-            "reason": f"Reflexive fix on {task_id}" if (attempts > 1 and is_success) else None,
+            "mutated": bool(newly_added_rules),
+            "rule_added": newly_added_rules[0] if newly_added_rules else None,
+            "rules_added": newly_added_rules,
+            "learning_review_pending": bool(attempts > 1 and is_success and not newly_added_rules),
+            "reason": f"Added {', '.join(newly_added_rules)} on {task_id}" if newly_added_rules else None,
         },
     }
     if traj_data.get("scope_report") is not None:
         new_run["scope_report"] = traj_data["scope_report"]
     runs.append(new_run)
 
-    # Credit prevented_errors_count on injected rules when evaluation passed
+    # Credit prevented_errors_count on injected rules when evaluation passed and promote PROBATION -> PROVEN at >= 3
     if is_success and injected_rules:
         inj_set = {r.strip().upper() for r in injected_rules if r.strip()}
         for rule_entry in data.get("active_rules_for_agents", []):
             if str(rule_entry.get("rule_id", "")).upper() in inj_set:
-                rule_entry["prevented_errors_count"] = int(rule_entry.get("prevented_errors_count", 0)) + 1
+                new_cnt = int(rule_entry.get("prevented_errors_count", 0)) + 1
+                rule_entry["prevented_errors_count"] = new_cnt
+                if new_cnt >= 3 and rule_entry.get("status") == "PROBATION":
+                    rule_entry["status"] = "PROVEN"
 
-    # Recompute summary KPIs
+    # Recompute summary KPIs and real failure taxonomy
+    failure_taxonomy: dict[str, int] = {}
+    for r in runs:
+        for step_name in r.get("failed_step_names", []) or []:
+            key = str(step_name).strip().lower() or "unknown"
+            failure_taxonomy[key] = failure_taxonomy.get(key, 0) + 1
+        if not r.get("failed_step_names") and r.get("status") == "FAIL":
+            cat = str(r.get("failure_category", "unknown")).strip().lower()
+            failure_taxonomy[cat] = failure_taxonomy.get(cat, 0) + 1
     total_runs = len(runs)
     fp_ok = sum(1 for r in runs if r.get("first_pass_success") is True)
     t_useful = sum(int(r.get("metrics", {}).get("useful_actions", 0)) for r in runs)
@@ -472,7 +522,7 @@ def _record_standalone_state(
         "total_cached_tokens": t_cached,
         "cache_hit_ratio_pct": round((t_cached / max(1, t_prompt)) * 100.0, 1),
         "total_estimated_cost_usd": round(t_cost, 4),
-        "failure_taxonomy": {},
+        "failure_taxonomy": failure_taxonomy,
     }
 
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -480,6 +530,48 @@ def _record_standalone_state(
     tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp_path, STATE_FILE)
     print(f"[OK] [RSI Telemetry] Recorded run_{run_num:03d} ({telemetry_source}) into {STATE_FILE}")
+
+
+def _append_telemetry_history(traj_data: dict, task_id: str, task_title: str, sprint_id: str,
+                              agent_name: str, model: str, attempts: int, duration_sec: float,
+                              useful_actions: int, wasted_actions: int, prompt_tokens: int,
+                              output_tokens: int, cached_tokens: int, telemetry_source: str,
+                              scope_drift_count: int, injected_rules: list) -> None:
+    """Appends a rotated run record to gitignored .agents/telemetry/telemetry_history.jsonl."""
+    try:
+        import memory_journal
+        eval_score = float(traj_data.get("total_score", 100))
+        is_success = traj_data.get("status", "PASS") == "PASS" and eval_score >= 100
+        entry = {
+            "kind": "RUN",
+            "project": ROOT_DIR.name,
+            "task_id": task_id,
+            "task_title": task_title,
+            "sprint_id": sprint_id,
+            "agent_name": agent_name,
+            "model": model,
+            "attempts_count": attempts,
+            "duration_sec": duration_sec,
+            "eval_score": eval_score,
+            "status": "SUCCESS" if is_success else "FAIL",
+            "telemetry_source": telemetry_source,
+            "prompt_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "cached_tokens": cached_tokens,
+            "useful_actions": useful_actions,
+            "wasted_actions": wasted_actions,
+            "estimated_cost_usd": _estimate_run_cost(model, prompt_tokens, output_tokens, cached_tokens),
+            "failed_steps": [
+                str(s.get("step", "unknown"))
+                for s in traj_data.get("failed_steps", [])
+                if isinstance(s, dict)
+            ],
+            "injected_rule_ids": [str(r) for r in injected_rules],
+            "scope_drift_count": scope_drift_count,
+        }
+        memory_journal.append_telemetry_history(entry)
+    except Exception:
+        pass
 
 
 def record_latest_eval(attempts: int = 1, agent_name: str = "antigravity-agent", model: Optional[str] = None) -> None:
@@ -509,6 +601,14 @@ def record_latest_eval(attempts: int = 1, agent_name: str = "antigravity-agent",
     scope_report = traj_data.get("scope_report")
     scope_drift_count = len(scope_report.get("out_of_scope_files", [])) if isinstance(scope_report, dict) else 0
 
+    if attempts == 1:
+        traj_attempt = int(traj_data.get("attempt") or 0)
+        resolved_cnt = int((traj_data.get("rsi_learning_trigger") or {}).get("resolved_failures_count") or 0)
+        sess_fail_cnt = int(active_session.get("failure_count") or 0)
+        inferred = max(traj_attempt, resolved_cnt + 1 if resolved_cnt > 0 else 1, sess_fail_cnt)
+        if inferred > 1:
+            attempts = inferred
+
     duration_sec = float(
         traj_data.get("task_elapsed_sec")
         or round(float(traj_data.get("total_duration_ms", 12000)) / 1000.0, 2)
@@ -532,15 +632,45 @@ def record_latest_eval(attempts: int = 1, agent_name: str = "antigravity-agent",
         wasted_actions = len(traj_data.get("failed_steps", [])) + scope_drift_count
         active_model = model or detect_active_model()
 
-    # Check if cognitive-rsi-ops cli is accessible
-    cli_path = ROOT_DIR / "cli.py"
-    if not cli_path.exists():
-        for cand in [ROOT_DIR.parent / "cognitive-rsi-ops" / "cli.py", Path.home() / "cognitive-rsi-ops" / "cli.py"]:
-            if cand.exists():
-                cli_path = cand
-                break
+    _append_telemetry_history(
+        traj_data=traj_data,
+        task_id=task_id,
+        task_title=task_title,
+        sprint_id=sprint_id,
+        agent_name=agent_name,
+        model=active_model,
+        attempts=attempts,
+        duration_sec=duration_sec,
+        useful_actions=useful_actions,
+        wasted_actions=wasted_actions,
+        prompt_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
+        telemetry_source=telemetry_source,
+        scope_drift_count=scope_drift_count,
+        injected_rules=injected_rules,
+    )
 
-    if cli_path.exists():
+    # Check if cognitive-rsi-ops cli is accessible and authentic
+    cli_candidates = []
+    if ROOT_DIR.name.lower() == "cognitive-rsi-ops":
+        cli_candidates.append(ROOT_DIR / "cli.py")
+    cli_candidates.extend([
+        ROOT_DIR.parent / "cognitive-rsi-ops" / "cli.py",
+        Path.home() / "cognitive-rsi-ops" / "cli.py",
+    ])
+    cli_path: Optional[Path] = None
+    for cand in cli_candidates:
+        if cand.exists() and not cand.is_symlink():
+            try:
+                head = cand.read_text(encoding="utf-8", errors="ignore")[:2048].lower()
+                if "cognitive" in head:
+                    cli_path = cand
+                    break
+            except Exception:
+                continue
+
+    if cli_path is not None:
         cmd = [
             sys.executable,
             str(cli_path),
@@ -564,11 +694,16 @@ def record_latest_eval(attempts: int = 1, agent_name: str = "antigravity-agent",
         if injected_rules:
             cmd.extend(["--injected-rules", ",".join(str(r) for r in injected_rules)])
 
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if res.returncode == 0:
-            print(f"[OK] [Cognitive-Ops] Recorded telemetry ({telemetry_source}, scope_drift={scope_drift_count}) into {STATE_FILE}")
-            return
-        print(f"[WARN] [Cognitive-Ops] CLI fallback triggered (rc={res.returncode}): {res.stderr.strip()[:120]}")
+        try:
+            res = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10
+            )
+            if res.returncode == 0:
+                print(f"[OK] [Cognitive-Ops] Recorded telemetry ({telemetry_source}, scope_drift={scope_drift_count}) into {STATE_FILE}")
+                return
+            print(f"[WARN] [Cognitive-Ops] CLI fallback triggered (rc={res.returncode}): {res.stderr.strip()[:120]}")
+        except Exception as e:
+            print(f"[WARN] [Cognitive-Ops] CLI fallback triggered: {e}")
 
     _record_standalone_state(
         traj_data=traj_data,
@@ -657,7 +792,7 @@ def verify_contract(target_dir: Optional[Path] = None) -> bool:
                         passed = False
 
                 source = latest_run.get("telemetry_source")
-                if source not in ("LIVE_TRANSCRIPT", "ESTIMATED_FALLBACK", "MANUAL_CLI"):
+                if source not in ("LIVE_TRANSCRIPT", "ESTIMATED_FALLBACK", "MANUAL_CLI", "TASKS_MD_BACKFILL"):
                     errors.append(f"Invalid telemetry_source: '{source}'")
                     passed = False
 

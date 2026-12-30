@@ -72,3 +72,16 @@ next-env.d.ts
 __pycache__/
 *.py[cod]
 *$py.class
+
+# RSI Protocol Ephemeral Telemetry & Logs
+evals/logs/
+evals/backups/
+backups/skills/
+.agents/telemetry/*.tmp
+.agents/telemetry/active_session.json
+.agents/telemetry/cognitive_state.json
+.agents/telemetry/sync_targets.json
+*.pyc
+
+# RSI Protocol Ephemeral Telemetry & Logs
+.agents/telemetry/telemetry_history.jsonl

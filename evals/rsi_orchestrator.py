@@ -7,8 +7,10 @@ Drives reflexive retry loops (up to 3 attempts) and verifies integrity guardrail
 """
 
 import sys
+import os
 import re
 import fnmatch
+import shutil
 import subprocess
 import json
 import argparse
@@ -41,7 +43,38 @@ ALWAYS_ALLOWED_GOVERNANCE_FILES = {
     "VERSION",
     ".agents/telemetry/cognitive_state.json",
     ".agents/telemetry/active_session.json",
+    ".agents/telemetry/sync_targets.json",
+    "evals/logs/trajectory_latest.json",
 }
+
+CONSUMER_SYNCED_PROTOCOL_PATTERNS = (
+    "AGENTS.md",
+    "VERSION",
+    ".agents/rules/system_core.md",
+    ".agents/rules/fullstack_playbook.md",
+    ".agents/workflows/*",
+    ".agents/prompts/*",
+    "evals/*",
+    "evals/tests/*",
+)
+
+def is_consumer_project() -> bool:
+    """Returns True when running inside a consumer application repository rather than the source protocol repo."""
+    return any((ROOT_DIR / m).exists() for m in ("package.json", "pyproject.toml", "Cargo.toml", "go.mod"))
+
+def is_governance_exempt(file_path: str) -> bool:
+    """Returns True if file_path is exempt from Scope Drift checks (including synced protocol files in consumer repos)."""
+    if file_path in ALWAYS_ALLOWED_GOVERNANCE_FILES:
+        return True
+    if fnmatch.fnmatch(file_path, "docs/handoffs/*"):
+        return True
+    if fnmatch.fnmatch(file_path, "docs/memory/*"):
+        return True
+    if is_consumer_project():
+        for pat in CONSUMER_SYNCED_PROTOCOL_PATTERNS:
+            if file_path == pat or fnmatch.fnmatch(file_path, pat):
+                return True
+    return False
 
 def _parse_iso_utc(raw_ts: str | None) -> datetime | None:
     if not raw_ts or not isinstance(raw_ts, str):
@@ -133,6 +166,15 @@ def run_evaluation(attempt: int, quick: bool = True) -> bool:
         print(f"[WARN] [RSI Loop] Telemetry hook skipped: {e}")
 
     if passed:
+        post_session = load_active_session()
+        learning_trigger = None
+        if TRAJECTORY_FILE.exists():
+            try:
+                t_post = json.loads(TRAJECTORY_FILE.read_text(encoding="utf-8", errors="ignore"))
+                learning_trigger = t_post.get("rsi_learning_trigger")
+            except Exception:
+                learning_trigger = None
+
         save_active_session({
             "task_id": None,
             "task_title": None,
@@ -142,9 +184,19 @@ def run_evaluation(attempt: int, quick: bool = True) -> bool:
             "target_files_queried": [],
             "injected_modules": [],
             "injected_rule_ids": [],
-            "last_diagnosis_matches": []
+            "last_diagnosis_matches": [],
+            "pending_failures": [],
+            "failure_count": 0,
+            "last_resolved_failures": post_session.get("last_resolved_failures", []),
+            "learning_review_pending": bool(post_session.get("learning_review_pending", False)),
         })
         print(f"[OK] [RSI Loop] Deterministic validation passed (Score: 100/100) on attempt {attempt}!")
+        if isinstance(learning_trigger, dict) and learning_trigger.get("triggered"):
+            cnt = learning_trigger.get("resolved_failures_count", 0)
+            print(f"\n[RSI LEARNING TRIGGER] Recovered from {cnt} prior failure(s) on {task_id}!")
+            for rf in learning_trigger.get("resolved_failures", [])[:3]:
+                print(f"  - [{rf.get('step', 'unknown')}] {str(rf.get('error_excerpt', ''))[:100]}")
+            print("  -> Run: python evals/memory_engine.py --propose && python evals/memory_engine.py --persona meta")
         return True
     else:
         try:
@@ -158,8 +210,8 @@ def run_evaluation(attempt: int, quick: bool = True) -> bool:
         print(f"[WARN] [RSI Loop] Attempt {attempt} failed. Inspect evals/logs/trajectory_latest.json.")
         return False
 
-def parse_active_tasks() -> list[dict]:
-    """Extracts currently active [-] tasks (or the just-closed topmost [x] sprint task pre-commit) from docs/TASKS.md."""
+def parse_active_tasks(include_just_closed: bool = True) -> list[dict]:
+    """Extracts currently active [-] tasks (or optionally the most recently listed [x] sprint task pre-commit) from docs/TASKS.md."""
     if not TASKS_PATH.exists():
         return []
 
@@ -171,7 +223,7 @@ def parse_active_tasks() -> list[dict]:
 
     task_active_re = re.compile(r'^-\s*\[-\]\s*\*\*`?(TASK-[A-Z0-9\-]+)`?\*{0,2}(?:\s*[-:]\s*(.*))?')
     task_closed_re = re.compile(r'^-\s*\[[xX]\]\s*\*\*`?(TASK-[A-Z0-9\-]+)`?\*{0,2}(?:\s*[-:]\s*(.*))?')
-    any_top_task_re = re.compile(r'^-\s*\[[ xX\-]\]\s*\*\*`?(TASK-[A-Z0-9\-]+)`?')
+    any_top_task_re = re.compile(r'^-\s*\[[ xX\-!]\]\s*\*\*`?(TASK-[A-Z0-9\-]+)`?')
 
     for line in lines:
         if line.startswith("## Active Sprint"):
@@ -186,14 +238,14 @@ def parse_active_tasks() -> list[dict]:
         m_active = task_active_re.match(line)
         if m_active:
             raw_title = (m_active.group(2) or "").strip(" *:-")
-            current_task = {"id": m_active.group(1), "title": raw_title or m_active.group(1), "targets": []}
+            current_task = {"id": m_active.group(1), "title": raw_title or m_active.group(1), "targets": [], "status": "active"}
             active_tasks.append(current_task)
             continue
 
         m_closed = task_closed_re.match(line)
         if in_active_sprint and m_closed:
             raw_title = (m_closed.group(2) or "").strip(" *:-")
-            current_task = {"id": m_closed.group(1), "title": raw_title or m_closed.group(1), "targets": []}
+            current_task = {"id": m_closed.group(1), "title": raw_title or m_closed.group(1), "targets": [], "status": "closed"}
             closed_sprint_tasks.append(current_task)
             continue
 
@@ -207,14 +259,28 @@ def parse_active_tasks() -> list[dict]:
 
     if active_tasks:
         return active_tasks
-    # During Phase 4 closure (right after marking [-] -> [x] and before git commit), use the latest closed task
-    return closed_sprint_tasks[:1]
+    if include_just_closed:
+        return closed_sprint_tasks[-1:]
+    return []
+
+def parse_blocked_tasks() -> list[dict]:
+    """Extracts tasks marked [!] (BLOCKED) in docs/TASKS.md."""
+    if not TASKS_PATH.exists():
+        return []
+    blocked = []
+    blocked_re = re.compile(r'^-\s*\[!\]\s*\*\*`?(TASK-[A-Z0-9\-]+)`?\*{0,2}(?:\s*[-:]\s*(.*))?')
+    for line in TASKS_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m = blocked_re.match(line)
+        if m:
+            raw_title = (m.group(2) or "").strip(" *:-")
+            blocked.append({"id": m.group(1), "title": raw_title or m.group(1)})
+    return blocked
 
 def get_modified_workspace_files() -> list[str]:
-    """Returns git-modified and untracked files relative to ROOT_DIR."""
+    """Returns git-modified and untracked non-ignored files relative to ROOT_DIR."""
     try:
         res = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", "status", "--porcelain", "-uall"],
             cwd=str(ROOT_DIR),
             capture_output=True,
             text=True,
@@ -230,20 +296,14 @@ def get_modified_workspace_files() -> list[str]:
             if " -> " in path_part:
                 path_part = path_part.split(" -> ")[-1].strip()
             path_part = path_part.strip('"').replace("\\", "/")
-            if path_part.endswith("/"):
-                dir_path = ROOT_DIR / path_part
-                if dir_path.exists():
-                    for sub in dir_path.rglob("*"):
-                        if sub.is_file():
-                            modified.append(str(sub.relative_to(ROOT_DIR)).replace("\\", "/"))
-            else:
+            if path_part and not path_part.endswith("/"):
                 modified.append(path_part)
         return sorted(set(modified))
     except Exception:
         return []
 
 def matches_target_pattern(file_path: str, patterns: list[str]) -> bool:
-    if file_path in ALWAYS_ALLOWED_GOVERNANCE_FILES:
+    if is_governance_exempt(file_path):
         return True
     for pat in patterns:
         if file_path == pat:
@@ -273,10 +333,15 @@ def classify_task_scope(targets: list[str]) -> dict:
     target_impacts = []
     high_count = 0
     medium_count = 0
+    non_code_doc_files = {"docs/tasks.md", "readme.md", "changelog.md", "version", "license", "agents.md"}
     try:
         from stack_inspector import compute_blast_radius
         for tf in targets:
             if "*" in tf:
+                continue
+            tf_norm = tf.replace("\\", "/").strip().lower()
+            if tf_norm in non_code_doc_files or tf_norm.endswith((".md", ".txt", ".rst")):
+                target_impacts.append({"target": tf, "count": 0, "tier": "LOW"})
                 continue
             info = compute_blast_radius(tf)
             target_impacts.append(info)
@@ -322,7 +387,7 @@ def get_scope_drift_report() -> dict:
     """Computes structured Scope Drift status comparing git status against declared Target files."""
     modified_files = [
         f for f in get_modified_workspace_files()
-        if f not in ALWAYS_ALLOWED_GOVERNANCE_FILES
+        if not is_governance_exempt(f)
     ]
     active_tasks = parse_active_tasks()
 
@@ -415,7 +480,23 @@ def check_guardrails(strict_scope: bool = False) -> bool:
             else:
                 print(f"[OK] {mod.name}: {cnt}/{MAX_MODULE_LINES} lines")
 
-    # 3. Scope drift check against active [-] task in docs/TASKS.md
+    # 3. Project memory journal integrity check
+    try:
+        import memory_journal
+        if memory_journal.JOURNAL_PATH.exists():
+            mem_errors = memory_journal.validate_journal_path(memory_journal.JOURNAL_PATH)
+            if mem_errors:
+                for err in mem_errors[:10]:
+                    print(f"[FAIL] [Memory Journal] {err}")
+                passed = False
+            else:
+                mem_entries, _ = memory_journal.derive_entries()
+                print(f"[OK] docs/memory/journal.jsonl valid ({len(mem_entries)} entries)")
+    except Exception as exc:
+        print(f"[FAIL] [Memory Journal] Validation crashed: {exc}")
+        passed = False
+
+    # 4. Scope drift check against active [-] task in docs/TASKS.md
     scope_ok = check_scope_drift(strict=strict_scope)
     if not scope_ok:
         passed = False
@@ -522,7 +603,11 @@ def run_session_pulse() -> None:
     print(f"1. Health & Judge : {eval_status} | TASKS.md capacity: {tasks_lines}/{MAX_TASKS_LINES} lines")
 
     # Active & pending tasks with automatic [Scope: XS..XL] & Blast Radius
-    active = parse_active_tasks()
+    mod_files = get_modified_workspace_files()
+    active = parse_active_tasks(include_just_closed=False)
+    if not active and mod_files:
+        # Pre-commit Phase 4 closure: show just-closed sprint task while working tree is still dirty
+        active = parse_active_tasks(include_just_closed=True)
     sprint_id = parse_active_sprint_id()
     if active:
         try:
@@ -553,14 +638,53 @@ def run_session_pulse() -> None:
             for imp in sizing["target_impacts"][:5]:
                 impact_summary.append(f"{imp['target']} ({imp['tier']}:{imp['count']})")
             t_display = ", ".join(impact_summary) if impact_summary else "None declared"
-            print(f"2. Active Task    : {t['id']} [{sprint_id}] {sizing['scope_badge']} | Blast Radius: {sizing['max_tier']}")
+            closed_note = " (JUST CLOSED pre-commit)" if t.get("status") == "closed" else ""
+            print(f"2. Active Task    : {t['id']} [{sprint_id}]{closed_note} {sizing['scope_badge']} | Blast Radius: {sizing['max_tier']}")
             print(f"   |-- Targets    : {t_display}")
             print(f"   \\-- Directive  : {sizing['directive']}")
     else:
         print(f"2. Active Task    : None marked [-] in {sprint_id}. Mark a task [-] in docs/TASKS.md before editing code.")
 
+    blocked = parse_blocked_tasks()
+    if blocked:
+        b_list = ", ".join(b["id"] for b in blocked)
+        print(f"   [!] Blocked    : {b_list} (awaiting human guidance)")
+
+    try:
+        from memory_engine import load_active_session
+        pulse_sess = load_active_session()
+        if pulse_sess.get("learning_review_pending") and pulse_sess.get("last_resolved_failures"):
+            l_cnt = len(pulse_sess.get("last_resolved_failures", []))
+            print(f"   [!] Learning   : {l_cnt} resolved failure(s) pending review -> python evals/memory_engine.py --propose")
+    except Exception:
+        pass
+
+    try:
+        import handoff_bus
+        ho = handoff_bus.summarize_handoffs()
+        if ho.get("total_threads", 0) > 0:
+            to_bits = ", ".join(
+                f"{cnt} to {dest}"
+                for dest, cnt in sorted(ho.get("open_by_to", {}).items(), key=lambda kv: (-kv[1], kv[0]))
+            ) or "none"
+            print(f"   Handoffs       : {ho['open']} open ({to_bits}) | {ho['resolved']} resolved | {ho['escalated']} escalated")
+    except Exception:
+        pass
+
+    try:
+        import memory_journal
+        mj = memory_journal.summarize_journal()
+        if mj.get("total", 0) > 0:
+            latest = mj.get("latest") or {}
+            print(
+                f"   Memory Journal : {mj['open']} open ({mj['open_decisions']} decisions, "
+                f"{mj['open_findings']} findings, {mj['open_questions']} questions) | {mj['total']} entries | "
+                f"last: {latest.get('id', '?')} [{latest.get('type', '?')}]"
+            )
+    except Exception:
+        pass
+
     # Working tree & scope status
-    mod_files = get_modified_workspace_files()
     if mod_files:
         print(f"3. Git Workspace  : {len(mod_files)} modified file(s): {', '.join(mod_files[:5])}")
     else:
@@ -574,11 +698,12 @@ def run_session_pulse() -> None:
         candidate_files.extend(t["targets"])
     if candidate_files:
         try:
-            from memory_engine import MODULE_TRIGGERS
+            from memory_engine import discover_module_triggers
+            triggers_map = discover_module_triggers()
             matched_mods = set()
             for cf in candidate_files:
                 cf_low = cf.lower().replace("\\", "/")
-                for mod, kw_list in MODULE_TRIGGERS.items():
+                for mod, kw_list in triggers_map.items():
                     if any(k in cf_low for k in kw_list):
                         matched_mods.add(mod)
             if matched_mods:
@@ -609,6 +734,274 @@ def run_session_pulse() -> None:
     except Exception:
         pass
 
+    # 6. Target Sync Registry reminder (for protocol repository)
+    try:
+        from version_manager import load_sync_targets
+        targets = load_sync_targets()
+        if targets:
+            t_names = ", ".join(t.get("name", "target") for t in targets)
+            print(f"6. Sync Targets   : {len(targets)} registered ({t_names}) -> Ask user after commit before running --sync-all / --sync-to")
+        elif not (ROOT_DIR / "package.json").exists():
+            print("6. Sync Targets   : None registered yet -> Ask user for target workspace paths after commit to initialize --sync-to")
+    except Exception:
+        pass
+
+PUBLIC_ASSET_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".mp4", ".mov", ".webm"}
+MAX_PUBLIC_ASSET_BYTES = 512_000
+FOR_LOOP_RE = re.compile(r'^\s*for\s*\(')
+DB_AWAIT_RE = re.compile(r'\bawait\s+(?:prisma|db)\.[a-zA-Z0-9_]+\.(?:findUnique|findFirst|findMany|create|update|upsert|delete)\s*\(')
+
+def audit_heavy_public_assets() -> list[dict]:
+    """Detects oversized media/image assets (> 500 KB) inside public/."""
+    public_dir = ROOT_DIR / "public"
+    if not public_dir.is_dir():
+        return []
+    heavy = []
+    for root, dirs, files in os.walk(public_dir):
+        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+        for fname in files:
+            p = Path(root) / fname
+            if p.is_symlink() or p.suffix.lower() not in PUBLIC_ASSET_EXTENSIONS:
+                continue
+            try:
+                sz = p.stat().st_size
+                if sz > MAX_PUBLIC_ASSET_BYTES:
+                    heavy.append({
+                        "file": str(p.relative_to(ROOT_DIR)).replace("\\", "/"),
+                        "size_kb": round(sz / 1024, 1)
+                    })
+            except OSError:
+                continue
+    return sorted(heavy, key=lambda x: -x["size_kb"])
+
+def audit_n_plus_one_queries() -> list[dict]:
+    """Static check for awaited Prisma/DB queries directly inside for-loops in src/."""
+    src_dir = ROOT_DIR / "src"
+    if not src_dir.is_dir():
+        return []
+    findings = []
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".next") and not (Path(root) / d).is_symlink()]
+        for fname in files:
+            p = Path(root) / fname
+            if p.is_symlink() or p.suffix.lower() not in (".ts", ".tsx", ".js", ".jsx"):
+                continue
+            try:
+                content = p.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            if "await" not in content or "for" not in content:
+                continue
+            lines = content.splitlines()
+            for_window = 0
+            for idx, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if stripped.startswith("//") or stripped.startswith("*"):
+                    continue
+                if FOR_LOOP_RE.match(line):
+                    for_window = 8
+                    continue
+                if for_window > 0:
+                    if DB_AWAIT_RE.search(line):
+                        findings.append({
+                            "file": str(p.relative_to(ROOT_DIR)).replace("\\", "/"),
+                            "line": idx,
+                            "sample": stripped[:70]
+                        })
+                        for_window = 0
+                    else:
+                        for_window -= 1
+    return findings
+
+def run_dependency_cve_audit() -> tuple[str, str]:
+    """Runs production dependency CVE audit (high/critical) if package.json exists."""
+    if not (ROOT_DIR / "package.json").exists():
+        return ("SKIP", "No package.json detected (protocol or non-Node repository).")
+    pm = "npm"
+    if (ROOT_DIR / "pnpm-lock.yaml").exists():
+        pm = "pnpm"
+    elif (ROOT_DIR / "yarn.lock").exists():
+        pm = "yarn"
+    pm_bin = shutil.which(pm)
+    if not pm_bin:
+        return ("WARN", f"Package manager '{pm}' not found in PATH.")
+
+    if pm == "pnpm":
+        cmd = [pm_bin, "audit", "--prod", "--audit-level=high"]
+    elif pm == "yarn":
+        cmd = [pm_bin, "audit", "--groups", "dependencies", "--level", "high"]
+    else:
+        cmd = [pm_bin, "audit", "--omit=dev", "--audit-level=high"]
+
+    try:
+        res = subprocess.run(cmd, cwd=str(ROOT_DIR), shell=False, capture_output=True, text=True, timeout=45, encoding="utf-8", errors="replace")
+        if res.returncode == 0:
+            return ("OK", f"{pm} prod dependency audit passed (0 high/critical CVEs).")
+        combined = (res.stderr or res.stdout or "").strip()
+        low = combined.lower()
+        if any(net_err in low for net_err in ("enotfound", "eai_again", "etimedout", "network", "offline", "econnrefused")):
+            return ("WARN", f"{pm} audit skipped (network unavailable).")
+        tail = " | ".join([l.strip() for l in combined.splitlines() if l.strip()][-3:])
+        return ("FAIL", f"{pm} audit reported high/critical CVEs: {tail[:180]}")
+    except subprocess.TimeoutExpired:
+        return ("WARN", f"{pm} audit timed out after 45s.")
+    except Exception as e:
+        return ("WARN", f"{pm} audit error: {e}")
+
+def build_sprint_gate_report() -> dict:
+    """Builds a deterministic sprint-end gate report consumable by CI/JSON/SARIF."""
+    cve_status, cve_msg = run_dependency_cve_audit()
+    heavy = audit_heavy_public_assets()
+    n1_hits = audit_n_plus_one_queries()
+    mod_files = get_modified_workspace_files()
+    ui_pages = [f for f in mod_files if f.startswith("src/app/") and f.endswith("page.tsx")]
+
+    passed = cve_status != "FAIL"
+    findings: list[dict] = []
+    if cve_status == "FAIL":
+        findings.append({
+            "rule_id": "RSI-GATE-DEPENDENCY-CVES",
+            "severity": "high",
+            "message": cve_msg,
+            "file": "",
+        })
+    for item in heavy:
+        findings.append({
+            "rule_id": "RSI-GATE-PUBLIC-ASSET",
+            "severity": "medium",
+            "message": f"Oversized public asset: {item['file']} ({item['size_kb']} KB)",
+            "file": item["file"],
+        })
+    for hit in n1_hits:
+        findings.append({
+            "rule_id": "RSI-GATE-DB-N-PLUS-ONE",
+            "severity": "medium",
+            "message": f"Potential awaited DB query inside loop: {hit['sample']}",
+            "file": hit["file"],
+            "line": hit.get("line", 1),
+        })
+    for page in ui_pages:
+        findings.append({
+            "rule_id": "RSI-GATE-LCP-ADVISORY",
+            "severity": "low",
+            "message": f"Review LCP for modified UI page: {page}",
+            "file": page,
+        })
+
+    return {
+        "schema_version": "1.0",
+        "gate": "sprint-end",
+        "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "passed": passed,
+        "checks": {
+            "dependency_cves": {"status": cve_status, "message": cve_msg},
+            "public_assets": {"status": "WARN" if heavy else "OK", "count": len(heavy), "items": heavy},
+            "db_n_plus_one": {"status": "WARN" if n1_hits else "OK", "count": len(n1_hits), "items": n1_hits},
+            "ui_lcp": {"status": "INFO" if ui_pages else "OK", "count": len(ui_pages), "items": ui_pages},
+        },
+        "findings": findings,
+    }
+
+
+def build_sprint_gate_sarif(report: dict) -> dict:
+    """Projects the sprint-end gate report to SARIF 2.1.0."""
+    level_map = {"high": "error", "medium": "warning", "low": "note"}
+    results = []
+    for item in report.get("findings", []):
+        result = {
+            "ruleId": item.get("rule_id", "RSI-GATE-FINDING"),
+            "level": level_map.get(str(item.get("severity", "")).lower(), "warning"),
+            "message": {"text": item.get("message", "")},
+        }
+        if item.get("file"):
+            result["locations"] = [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": str(item["file"]).replace("\\", "/")},
+                        "region": {"startLine": int(item.get("line", 1) or 1)},
+                    }
+                }
+            ]
+        results.append(result)
+    rules = []
+    seen = set()
+    for item in report.get("findings", []):
+        rid = item.get("rule_id", "RSI-GATE-FINDING")
+        if rid not in seen:
+            seen.add(rid)
+            rules.append({
+                "id": rid,
+                "name": rid.replace("-", "").title(),
+                "shortDescription": {"text": "RSI sprint-end gate finding."},
+            })
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "rsi-sprint-gate",
+                        "version": str(report.get("schema_version", "1.0")),
+                        "rules": rules,
+                    }
+                },
+                "properties": {
+                    "passed": bool(report.get("passed", False)),
+                    "checks": report.get("checks", {}),
+                },
+                "results": results,
+            }
+        ],
+    }
+
+
+def run_sprint_gate(output_format: str = "text") -> bool:
+    """Executes ONLY net-new sprint-end security & performance checks (no re-running passed task suites)."""
+    report = build_sprint_gate_report()
+    passed = bool(report.get("passed", False))
+
+    if output_format == "json":
+        print(json.dumps(report, indent=2, ensure_ascii=True))
+        return passed
+    if output_format == "sarif":
+        print(json.dumps(build_sprint_gate_sarif(report), indent=2, ensure_ascii=True))
+        return passed
+
+    checks = report["checks"]
+    cve = checks["dependency_cves"]
+    heavy = checks["public_assets"]["items"]
+    n1_hits = checks["db_n_plus_one"]["items"]
+    ui_pages = checks["ui_lcp"]["items"]
+
+    print("=== [RSI SPRINT-END SECURITY & PERFORMANCE GATE] ===")
+    print(f"1. Dependency CVEs : [{cve['status']}] {cve['message']}")
+
+    if heavy:
+        print(f"2. Public Assets   : [WARN] {len(heavy)} oversized asset(s) (> 500 KB):")
+        for item in heavy[:10]:
+            print(f"   - {item['file']} ({item['size_kb']} KB)")
+    else:
+        print("2. Public Assets   : [OK] 0 oversized static assets (> 500 KB) in public/.")
+
+    if n1_hits:
+        print(f"3. DB N+1 Guard    : [WARN] {len(n1_hits)} potential awaited DB query inside for-loop:")
+        for hit in n1_hits[:10]:
+            print(f"   - {hit['file']}:{hit['line']} -> {hit['sample']}")
+    else:
+        print("3. DB N+1 Guard    : [OK] 0 obvious N+1 DB loop patterns detected in src/.")
+
+    if ui_pages:
+        print(f"4. UI LCP Check    : [INFO] {len(ui_pages)} modified UI page(s) -> run DevTools/LCP check before final commit:")
+        for up in ui_pages[:8]:
+            print(f"   - {up}")
+    else:
+        print("4. UI LCP Check    : [OK] No modified UI page.tsx files pending LCP review.")
+
+    print("-" * 52)
+    print(f"[{'PASS' if passed else 'FAIL'}] Sprint-End Gate complete.")
+    return passed
+
 def main():
     parser = argparse.ArgumentParser(description="RSI Protocol Orchestrator")
     parser.add_argument("--pulse", action="store_true", help="1-command Cold-Start Cockpit Briefing (<50ms)")
@@ -619,9 +1012,38 @@ def main():
     parser.add_argument("--strict-scope", action="store_true", help="Fail with exit code 1 on any scope drift or unregistered coding")
     parser.add_argument("--rollover", action="store_true", help="Archive completed [x] sprint blocks from docs/TASKS.md to docs/archive/tasks/")
     parser.add_argument("--dry-run", action="store_true", help="Preview --rollover without modifying files")
+    parser.add_argument("--sprint-gate", action="store_true", help="Run net-new sprint-end security (CVE) and performance (assets, N+1, LCP) gate")
+    parser.add_argument("--heartbeat", action="store_true", help="Run review-only cross-project rule convergence heartbeat")
+    parser.add_argument("--heartbeat-strict", action="store_true", help="Return non-zero from --heartbeat on high-severity convergence findings")
+    parser.add_argument("--format", choices=("text", "json", "sarif"), default="text", help="Output format for --sprint-gate and --heartbeat (default: text)")
     parser.add_argument("--sync-to", metavar="TARGET_DIR", help="Synchronize or update protocol engine into a target project workspace")
     parser.add_argument("--init-target", metavar="TARGET_DIR", help="Initialize protocol structure and sync into a new target project")
+    parser.add_argument("--sync-targets", action="store_true", help="List locally registered consumer target projects")
+    parser.add_argument("--sync-all", action="store_true", help="Synchronize protocol updates to all locally registered target projects")
     args = parser.parse_args()
+
+    if args.heartbeat:
+        from cognitive_heartbeat import run_convergence_heartbeat
+        ok, rendered = run_convergence_heartbeat(
+            output_format=args.format,
+            strict=args.heartbeat_strict,
+        )
+        print(rendered)
+        sys.exit(0 if ok else 1)
+
+    if args.sprint_gate:
+        ok = run_sprint_gate(output_format=args.format)
+        sys.exit(0 if ok else 1)
+
+    if args.sync_targets:
+        from version_manager import list_sync_targets
+        list_sync_targets(print_report=True)
+        sys.exit(0)
+
+    if args.sync_all:
+        from version_manager import sync_all_targets
+        ok = sync_all_targets()
+        sys.exit(0 if ok else 1)
 
     if args.sync_to:
         from version_manager import sync_protocol_to_target

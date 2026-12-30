@@ -31,7 +31,8 @@
     "rsi:scope": "python evals/rsi_orchestrator.py --scope",
     "rsi:map": "python evals/stack_inspector.py --map",
     "rsi:security": "python evals/security_audit.py",
-    "rsi:verify": "python evals/telemetry_hook.py --verify-contract"
+    "rsi:verify": "python evals/telemetry_hook.py --verify-contract",
+    "rsi:journal": "python evals/memory_journal.py list"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1167.0",

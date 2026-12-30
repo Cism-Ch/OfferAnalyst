@@ -1,0 +1,15 @@
+<!-- triggers: memory_engine, memory_journal, autocap, capture, promote, consolidate, lesson, finding, decision, fail, bug, fix, audit, security, skill, rule, TASKS, status, heartbeat, convergence, sarif, gate -->
+# RSI Controlled Self-Capitalization Module
+
+> Auto-triggered entry point for capturing, evaluating, promoting, applying, and consolidating durable improvements across code, skills, docs, and workflows.
+
+- **[R-AUTO-01] Lifecycle Discipline:** Treat every improvement as a tracked state machine: `CANDIDATE -> APPROVED -> PROBATION -> PROVEN | RETIRED | SUPERSEDED | BLOCKED`. Never jump directly from chat notes to global rules.
+- **[R-AUTO-02] Auto-Trigger Capture:** After any `FAIL -> PASS` recovery, resolved bug, security finding, skill integration/update, or R&D conclusion, run `python evals/memory_engine.py --capture` (with `--title`, `--rule-text`, `--evidence`, `--rationale`, `--rejected` when explicit).
+- **[R-AUTO-03] Controlled Promotion Policy:** Run `python evals/memory_engine.py --promote --review`. Reversible `local` rules with `recurrence >= 2` may auto-promote; `global` invariants, `system_core`, or `security_auth` changes require explicit human/cohort approval (`--approve`). Pass `--verify-gates` before promotion in CI or sprint closure.
+- **[R-AUTO-04] Safe Application & Rollback:** Run `python evals/memory_engine.py --apply` to append `APPROVED` rules into `.agents/rules/modules/*.md` strictly under the `< 80` line ceiling with unique `[R-DOM-XX]` IDs and a rollback snapshot (`--rollback <CAND_ID>`).
+- **[R-AUTO-05] Hard Safety Guards:** Never weaken tests, validators, or security checks; after 3 failed promotion/apply attempts, mark `[!] BLOCKED` and escalate.
+- **[R-AUTO-06] Consolidation Cadence:** Periodically run `python evals/memory_engine.py --consolidate` to graduate `PROBATION -> PROVEN` rules (0 recurrences) and retire ineffective rules (`recurred_since_apply >= 2`). Use evidence score (hits, recurrence, age, post-apply failures) rather than age alone.
+- **[R-AUTO-07] Lifecycle Observability:** Run `python evals/memory_engine.py --status [--format text|json|sarif]` to inspect lifecycle counters, approval risks, aging probation, and candidate evidence without relying on IDE transcripts.
+- **[R-AUTO-08] Review-Only Convergence Heartbeat:** Run `python evals/cognitive_heartbeat.py --check [--format text|json|sarif]` (or `rsi_orchestrator.py --heartbeat`) to detect duplicate, conflicting, or stale rules across registered targets; never mutate target repos silently.
+- **[R-AUTO-09] Gate Findings Ingestion:** Ingest reviewed gate sidecars with `python evals/memory_engine.py --ingest-gates <sidecar.json...>`; deduplicate by fingerprint, preserve evidence, require normal promotion, and reject weakening proposals.
+- **[R-AUTO-10] CI-Native Reports:** Use structured JSON/SARIF for `--status`, `--sprint-gate`, and `--heartbeat` with stable exit codes (`0` pass, `1` gate/strict failure); keep text mode as the human default.
